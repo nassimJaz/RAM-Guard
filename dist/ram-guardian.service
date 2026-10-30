@@ -1,0 +1,17 @@
+[Unit]
+Description=RAM Guardian, garde-fou mémoire pour les builds lourds
+
+[Service]
+Type=exec
+ExecStart="@DAEMON@"
+Restart=always
+RestartSec=1
+# Protège la mémoire du daemon et le rend moins prioritaire pour l'OOM killer (R-05, R-06).
+# 100 est le plancher sans root : la valeur du gestionnaire systemd utilisateur.
+MemoryMin=16M
+OOMScoreAdjust=100
+LimitMEMLOCK=64M
+StandardError=journal
+
+[Install]
+WantedBy=default.target
