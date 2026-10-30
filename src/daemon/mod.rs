@@ -2,6 +2,7 @@
 //!
 //! En M1, il observe et notifie ; il n'agit sur aucun processus, quel que soit le mode.
 
+mod bus;
 mod ipc;
 mod notify;
 
@@ -13,15 +14,15 @@ use rustix::mm::MlockAllFlags;
 
 use crate::config::Config;
 use crate::proto::{self, MAX_WHY, Request, Response};
-use crate::psi::{self, PsiFile, PsiSnapshot, StallKind, Trigger};
+use crate::psi::{self, Pressure, PsiFile, PsiSnapshot, StallKind, Trigger};
 use crate::ringlog::{Record, RingLog};
-use crate::state::{Level, StateMachine, Transition};
+use crate::state::{Level, StateMachine};
 use crate::vmstat::{VmCounters, VmstatFile};
 
 const MIN_KERNEL: (u32, u32) = (6, 4);
 const WINDOW_US: u32 = 2_000_000;
 const LOG_CAPACITY: usize = 512;
-/// Période d'échantillonnage hors `NORMAL`, pour suivre la descente.
+/// Période de mesure hors `NORMAL` ou pendant une montée à confirmer.
 const ACTIVE_TICK: Timespec = Timespec {
     tv_sec: 1,
     tv_nsec: 0,
@@ -70,8 +71,9 @@ pub fn run() -> io::Result<()> {
     let mut machine = StateMachine::new(cfg.thresholds, now_ms());
     let mut level_since_unix_ms = unix_ms();
     let mut snap = psi_file.read()?;
+    let mut snap_ms = now_ms();
+    let mut pressure = Pressure::default();
     let mut prev_vm: VmCounters = vm_file.read()?;
-    let mut prev_vm_ms = now_ms();
     eprintln!(
         "ram-guardiand démarré : mode {}, mémoire verrouillée : {memory_locked}",
         cfg.mode.as_str()
@@ -89,7 +91,7 @@ pub fn run() -> io::Result<()> {
             let clients: Vec<_> = server.client_fds().collect();
             fds.extend(clients.iter().map(|fd| PollFd::new(fd, PollFlags::IN)));
 
-            let timeout = (machine.level() != Level::Normal).then_some(&ACTIVE_TICK);
+            let timeout = machine.needs_sampling().then_some(&ACTIVE_TICK);
             match rustix::event::poll(&mut fds, timeout) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
@@ -111,36 +113,38 @@ pub fn run() -> io::Result<()> {
         }
 
         let now = now_ms();
-        let fired = trigger_ready.iter().any(|&r| r);
-        if fired || machine.level() != Level::Normal {
+        // Le plus haut trigger qui a sonné ; un trigger seul ne fait que lancer les mesures.
+        let fired = triggers
+            .iter()
+            .zip(trigger_ready)
+            .filter(|(_, ready)| *ready)
+            .map(|((_, level), _)| *level)
+            .max_by_key(|level| level.rank());
+        if fired.is_some() || machine.needs_sampling() {
+            let prev = snap;
             snap = psi_file.read()?;
+            let measured = Pressure::between(&prev, &snap, now - snap_ms);
             let vm_now = vm_file.read()?;
-            let rates = vm_now.rates_since(&prev_vm, now - prev_vm_ms);
+            let rates = vm_now.rates_since(&prev_vm, now - snap_ms);
+            snap_ms = now;
             prev_vm = vm_now;
-            prev_vm_ms = now;
+            if let Some(m) = measured {
+                pressure = m;
+            }
 
-            let mut record = |t: Transition| {
+            if let Some(t) = machine.observe(now, fired, measured.as_ref()) {
                 log.push(Record {
                     unix_ms: unix_ms(),
                     from: t.from,
                     to: t.to,
                     cause: t.cause,
+                    pressure,
                     some_avg10: snap.some.avg10,
                     full_avg10: snap.full.avg10,
                     vm: rates,
                 });
                 level_since_unix_ms = unix_ms();
-                notifier.on_transition(&t, &snap);
-            };
-            for (i, (_, level)) in triggers.iter().enumerate() {
-                if trigger_ready[i]
-                    && let Some(t) = machine.trigger(now, *level)
-                {
-                    record(t);
-                }
-            }
-            if let Some(t) = machine.sample(now, &snap) {
-                record(t);
+                notifier.on_transition(&t, &pressure);
             }
         }
 
@@ -151,6 +155,7 @@ pub fn run() -> io::Result<()> {
             level: machine.level(),
             level_since_unix_ms,
             psi: snap,
+            pressure,
             memory_locked,
             notifications: notifier.available(),
         };
@@ -166,6 +171,7 @@ struct Status {
     level: Level,
     level_since_unix_ms: u64,
     psi: PsiSnapshot,
+    pressure: Pressure,
     memory_locked: bool,
     notifications: bool,
 }
@@ -177,6 +183,7 @@ fn handle(req: Request, cfg: &mut Config, status: &Status, log: &RingLog) -> Res
             mode: cfg.mode,
             level_since_unix_ms: status.level_since_unix_ms,
             psi: status.psi,
+            pressure: status.pressure,
             memory_locked: status.memory_locked,
             notifications: status.notifications,
         },

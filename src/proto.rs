@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Mode;
-use crate::psi::PsiSnapshot;
+use crate::psi::{Pressure, PsiSnapshot};
 use crate::ringlog::Record;
 use crate::state::Level;
 
@@ -33,6 +33,8 @@ pub enum Response {
         mode: Mode,
         level_since_unix_ms: u64,
         psi: PsiSnapshot,
+        /// Dernière pression mesurée seconde par seconde.
+        pressure: Pressure,
         memory_locked: bool,
         notifications: bool,
     },

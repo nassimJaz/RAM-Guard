@@ -30,6 +30,35 @@ pub struct PsiSnapshot {
     pub full: Avg,
 }
 
+/// Au-delà, une moyenne entre deux relevés ne dit plus rien de l'instant présent.
+pub const MAX_MEASURE_INTERVAL_MS: u64 = 3_000;
+
+/// Pression mesurée entre deux relevés : part du temps (en %) passée en stall.
+///
+/// Contrairement à `avg10`, qui lisse sur 10 s, elle suit l'instant présent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pressure {
+    pub some_pct: f32,
+    pub full_pct: f32,
+}
+
+impl Pressure {
+    /// `None` si l'intervalle est nul ou trop long pour être parlant.
+    pub fn between(prev: &PsiSnapshot, now: &PsiSnapshot, elapsed_ms: u64) -> Option<Self> {
+        if elapsed_ms == 0 || elapsed_ms > MAX_MEASURE_INTERVAL_MS {
+            return None;
+        }
+        // total est en µs : Δtotal / (elapsed_ms × 1000) × 100 = Δtotal / (elapsed_ms × 10).
+        let pct = |now: u64, before: u64| {
+            (now.saturating_sub(before) as f32 / (elapsed_ms as f32 * 10.0)).min(100.0)
+        };
+        Some(Self {
+            some_pct: pct(now.some.total_us, prev.some.total_us),
+            full_pct: pct(now.full.total_us, prev.full.total_us),
+        })
+    }
+}
+
 /// Parse le contenu d'un fichier PSI (`some …` puis `full …`).
 pub fn parse(text: &str) -> Option<PsiSnapshot> {
     let mut snap = PsiSnapshot::default();
@@ -181,6 +210,26 @@ mod tests {
     fn percent_to_stall() {
         assert_eq!(stall_us_for_percent(5.0, 2_000_000), 100_000);
         assert_eq!(stall_us_for_percent(20.0, 2_000_000), 400_000);
+    }
+
+    #[test]
+    fn pressure_between_two_reads() {
+        let at = |some: u64, full: u64| PsiSnapshot {
+            some: Avg {
+                total_us: some,
+                ..Avg::default()
+            },
+            full: Avg {
+                total_us: full,
+                ..Avg::default()
+            },
+        };
+        // 250 ms de stall some et 100 ms de full sur 1 s.
+        let p = Pressure::between(&at(1_000_000, 500_000), &at(1_250_000, 600_000), 1_000).unwrap();
+        assert_eq!(p.some_pct, 25.0);
+        assert_eq!(p.full_pct, 10.0);
+        assert!(Pressure::between(&at(0, 0), &at(0, 0), 0).is_none());
+        assert!(Pressure::between(&at(0, 0), &at(0, 0), MAX_MEASURE_INTERVAL_MS + 1).is_none());
     }
 
     #[test]

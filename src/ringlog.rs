@@ -7,6 +7,7 @@ use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 
+use crate::psi::Pressure;
 use crate::state::{Cause, Level};
 use crate::vmstat::VmRates;
 
@@ -16,6 +17,8 @@ pub struct Record {
     pub from: Level,
     pub to: Level,
     pub cause: Cause,
+    /// Pression mesurée sur la dernière seconde : ce qui a causé la transition.
+    pub pressure: Pressure,
     pub some_avg10: f32,
     pub full_avg10: f32,
     pub vm: VmRates,
@@ -60,10 +63,12 @@ impl RingLog {
         for rec in self.last(pending) {
             let _ = writeln!(
                 out,
-                "{} -> {} ({:?}) some10={:.2} full10={:.2} refault/s={:.0} pswpin/s={:.0} majflt/s={:.0}",
+                "{} -> {} ({:?}) some={:.1}% full={:.1}% some10={:.2} full10={:.2} refault/s={:.0} pswpin/s={:.0} majflt/s={:.0}",
                 rec.from.as_str(),
                 rec.to.as_str(),
                 rec.cause,
+                rec.pressure.some_pct,
+                rec.pressure.full_pct,
                 rec.some_avg10,
                 rec.full_avg10,
                 rec.vm.refault_per_s,
@@ -84,7 +89,8 @@ mod tests {
             unix_ms: ms,
             from: Level::Normal,
             to: Level::Watch,
-            cause: Cause::Sample,
+            cause: Cause::Sustained,
+            pressure: Pressure::default(),
             some_avg10: 6.0,
             full_avg10: 0.0,
             vm: VmRates::default(),

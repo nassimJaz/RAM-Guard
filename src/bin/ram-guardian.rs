@@ -93,6 +93,7 @@ fn status() -> io::Result<()> {
         mode,
         level_since_unix_ms,
         psi,
+        pressure,
         memory_locked,
         notifications,
     } = call(Request::Status)?
@@ -106,7 +107,11 @@ fn status() -> io::Result<()> {
     );
     println!("mode      {}", mode.as_str());
     println!(
-        "pression  some avg10 {:.1} %   full avg10 {:.1} %",
+        "pression  some {:.1} %   full {:.1} %   (dernière mesure sur 1 s)",
+        pressure.some_pct, pressure.full_pct
+    );
+    println!(
+        "moyenne   some {:.1} %   full {:.1} %   (avg10, lissée sur 10 s)",
         psi.some.avg10, psi.full.avg10
     );
     println!(
@@ -152,13 +157,13 @@ fn why(last: usize) -> io::Result<()> {
     }
     for r in records {
         println!(
-            "{:>12}  {:>8} -> {:<8}  {:<7}  some {:5.1} %  full {:5.1} %  refault/s {:>6.0}  pswpin/s {:>5.0}  majflt/s {:>5.0}",
+            "{:>12}  {:>8} -> {:<8}  {:<9}  some {:5.1} %  full {:5.1} %  refault/s {:>6.0}  pswpin/s {:>5.0}  majflt/s {:>5.0}",
             ago(r.unix_ms),
             r.from.as_str(),
             r.to.as_str(),
             format!("{:?}", r.cause).to_lowercase(),
-            r.some_avg10,
-            r.full_avg10,
+            r.pressure.some_pct,
+            r.pressure.full_pct,
             r.vm.refault_per_s,
             r.vm.pswpin_per_s,
             r.vm.majfault_per_s,
