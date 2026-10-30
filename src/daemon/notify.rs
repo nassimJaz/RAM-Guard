@@ -37,15 +37,52 @@ impl Notifier {
         self.bus.is_some()
     }
 
-    pub fn on_transition(&mut self, t: &Transition, pressure: &Pressure) {
+    /// `note` décrit une action du daemon (conteneurs mis en pause ou relancés) : elle est
+    /// toujours notifiée, même quand la transition seule ne le serait pas.
+    pub fn on_transition(&mut self, t: &Transition, pressure: &Pressure, note: Option<&str>) {
         let now = Instant::now();
-        let (summary, body, urgency) = match t.to {
+        let fallback = || {
+            note.map(|_| match t.to {
+                Level::Critical => ("Pression mémoire critique", String::new(), 2u8),
+                _ => ("Pression mémoire en baisse", String::new(), 0u8),
+            })
+        };
+        let Some((summary, mut body, urgency)) = self.message(t, pressure, now).or_else(fallback)
+        else {
+            return;
+        };
+        if let Some(note) = note {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(note);
+        }
+        match self.send(summary, &body, urgency) {
+            Ok(()) => {
+                self.last_sent = Some(now);
+                self.last_level = t.to;
+            }
+            Err(e) => {
+                eprintln!("échec de notification : {e}");
+                self.bus = None;
+                self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+            }
+        }
+    }
+
+    fn message(
+        &self,
+        t: &Transition,
+        pressure: &Pressure,
+        now: Instant,
+    ) -> Option<(&'static str, String, u8)> {
+        Some(match t.to {
             Level::Warning | Level::Critical => {
                 let recent = self
                     .last_sent
                     .is_some_and(|at| now.duration_since(at) < MIN_INTERVAL);
                 if recent && t.to.rank() <= self.last_level.rank() {
-                    return;
+                    return None;
                 }
                 if t.to == Level::Critical {
                     (
@@ -72,19 +109,8 @@ impl Notifier {
                 String::from("Retour à la normale."),
                 0u8,
             ),
-            _ => return,
-        };
-        match self.send(summary, &body, urgency) {
-            Ok(()) => {
-                self.last_sent = Some(now);
-                self.last_level = t.to;
-            }
-            Err(e) => {
-                eprintln!("échec de notification : {e}");
-                self.bus = None;
-                self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
-            }
-        }
+            _ => return None,
+        })
     }
 
     fn connect(&mut self) {

@@ -1,8 +1,10 @@
 //! Daemon `ram-guardiand` : une seule boucle `poll()`, mémoire verrouillée (R-01, R-02).
 //!
-//! En M1, il observe et notifie ; il n'agit sur aucun processus, quel que soit le mode.
+//! Il observe et notifie. En mode `auto`, il met aussi en pause les conteneurs Docker
+//! listés dans la config pendant `CRITICAL` (F-16) ; il n'agit sur rien d'autre.
 
 mod bus;
+mod docker;
 mod ipc;
 mod notify;
 
@@ -12,10 +14,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::mm::MlockAllFlags;
 
-use crate::config::Config;
+use crate::config::{Config, Mode};
 use crate::proto::{self, MAX_WHY, Request, Response};
 use crate::psi::{self, Pressure, PsiFile, PsiSnapshot, StallKind, Trigger};
-use crate::ringlog::{Record, RingLog};
+use crate::ringlog::{Action, Record, RingLog};
 use crate::state::{Level, StateMachine};
 use crate::vmstat::{VmCounters, VmstatFile};
 
@@ -34,6 +36,20 @@ pub fn run() -> io::Result<()> {
         eprintln!("config illisible, valeurs par défaut utilisées : {e}");
         Config::default()
     });
+
+    let containers: Vec<String> = cfg
+        .docker
+        .pause_on_critical
+        .iter()
+        .filter(|name| {
+            let ok = docker::valid_name(name);
+            if !ok {
+                eprintln!("nom de conteneur invalide ignoré : {name:?}");
+            }
+            ok
+        })
+        .cloned()
+        .collect();
 
     let th = cfg.thresholds;
     let triggers = [
@@ -57,6 +73,11 @@ pub fn run() -> io::Result<()> {
     let mut server = ipc::Server::bind(&proto::socket_path())?;
     let mut notifier = notify::Notifier::new();
     let mut log = RingLog::new(LOG_CAPACITY);
+    let mut pauser = docker::Pauser::new(
+        docker::SOCKET.into(),
+        proto::socket_path().with_file_name("ram-guardian.paused"),
+    );
+    pauser.recover();
 
     let memory_locked = match rustix::mm::mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE) {
         Ok(()) => true,
@@ -75,8 +96,13 @@ pub fn run() -> io::Result<()> {
     let mut pressure = Pressure::default();
     let mut prev_vm: VmCounters = vm_file.read()?;
     eprintln!(
-        "ram-guardiand démarré : mode {}, mémoire verrouillée : {memory_locked}",
-        cfg.mode.as_str()
+        "ram-guardiand démarré : mode {}, mémoire verrouillée : {memory_locked}, conteneurs à mettre en pause : {}",
+        cfg.mode.as_str(),
+        if containers.is_empty() {
+            String::from("aucun")
+        } else {
+            containers.join(", ")
+        }
     );
 
     loop {
@@ -133,6 +159,7 @@ pub fn run() -> io::Result<()> {
             }
 
             if let Some(t) = machine.observe(now, fired, measured.as_ref()) {
+                let (action, note) = act(t.to, cfg.mode, &containers, &mut pauser);
                 log.push(Record {
                     unix_ms: unix_ms(),
                     from: t.from,
@@ -142,9 +169,10 @@ pub fn run() -> io::Result<()> {
                     some_avg10: snap.some.avg10,
                     full_avg10: snap.full.avg10,
                     vm: rates,
+                    action,
                 });
                 level_since_unix_ms = unix_ms();
-                notifier.on_transition(&t, &pressure);
+                notifier.on_transition(&t, &pressure, note.as_deref());
             }
         }
 
@@ -159,7 +187,9 @@ pub fn run() -> io::Result<()> {
             memory_locked,
             notifications: notifier.available(),
         };
-        server.service(&client_ready, |req| handle(req, &mut cfg, &status, &log));
+        server.service(&client_ready, |req| {
+            handle(req, &mut cfg, &status, &log, &mut pauser)
+        });
 
         if machine.level() == Level::Normal && log.has_unflushed() {
             log.flush_to(&mut io::stderr().lock());
@@ -176,7 +206,46 @@ struct Status {
     notifications: bool,
 }
 
-fn handle(req: Request, cfg: &mut Config, status: &Status, log: &RingLog) -> Response {
+/// Pause en entrant en `CRITICAL` (mode `auto` seulement), relance dès qu'on en sort.
+/// Renvoie l'action journalisée et la ligne à ajouter à la notification.
+fn act(
+    to: Level,
+    mode: Mode,
+    containers: &[String],
+    pauser: &mut docker::Pauser,
+) -> (Action, Option<String>) {
+    if to == Level::Critical {
+        if mode != Mode::Auto || containers.is_empty() {
+            return (Action::None, None);
+        }
+        let paused = pauser.pause_all(containers);
+        if paused.is_empty() {
+            return (Action::None, None);
+        }
+        let note = format!("Mis en pause : {}.", paused.join(", "));
+        (Action::Paused(paused.len() as u16), Some(note))
+    } else {
+        // La relance ne dépend pas du mode : c'est défaire une action, jamais en faire une.
+        // Si Docker était injoignable, on retente à la transition suivante.
+        if pauser.paused().is_empty() {
+            return (Action::None, None);
+        }
+        let resumed = pauser.resume_all();
+        if resumed.is_empty() {
+            return (Action::None, None);
+        }
+        let note = format!("Relancés : {}.", resumed.join(", "));
+        (Action::Resumed(resumed.len() as u16), Some(note))
+    }
+}
+
+fn handle(
+    req: Request,
+    cfg: &mut Config,
+    status: &Status,
+    log: &RingLog,
+    pauser: &mut docker::Pauser,
+) -> Response {
     match req {
         Request::Status => Response::Status {
             level: status.level,
@@ -186,12 +255,22 @@ fn handle(req: Request, cfg: &mut Config, status: &Status, log: &RingLog) -> Res
             pressure: status.pressure,
             memory_locked: status.memory_locked,
             notifications: status.notifications,
+            paused_containers: pauser.paused().to_vec(),
         },
         Request::SetMode { mode } => {
             let previous = cfg.mode;
             cfg.mode = mode;
             match cfg.save() {
-                Ok(()) => Response::Mode { mode },
+                Ok(()) => {
+                    // En `observe`, le daemon n'agit plus : il défait ce qu'il avait fait.
+                    if mode == Mode::Observe {
+                        let resumed = pauser.resume_all();
+                        if !resumed.is_empty() {
+                            eprintln!("passage en observe, relancés : {}", resumed.join(", "));
+                        }
+                    }
+                    Response::Mode { mode }
+                }
                 Err(e) => {
                     cfg.mode = previous;
                     Response::Error {
@@ -203,6 +282,13 @@ fn handle(req: Request, cfg: &mut Config, status: &Status, log: &RingLog) -> Res
         Request::Why { last } => Response::Why {
             records: log.last(last.min(MAX_WHY)).copied().collect(),
         },
+        Request::Resume => {
+            let containers = pauser.resume_all();
+            if !containers.is_empty() {
+                eprintln!("relance demandée : {}", containers.join(", "));
+            }
+            Response::Resumed { containers }
+        }
     }
 }
 

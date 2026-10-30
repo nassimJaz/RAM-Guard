@@ -22,6 +22,30 @@ pub struct Record {
     pub some_avg10: f32,
     pub full_avg10: f32,
     pub vm: VmRates,
+    /// Ce que le daemon a fait à cette transition.
+    #[serde(default)]
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    None,
+    /// Conteneurs Docker mis en pause.
+    Paused(u16),
+    /// Conteneurs Docker relancés.
+    Resumed(u16),
+}
+
+impl Action {
+    pub fn describe(self) -> String {
+        match self {
+            Action::None => String::from("-"),
+            Action::Paused(n) => format!("pause {n}"),
+            Action::Resumed(n) => format!("relance {n}"),
+        }
+    }
 }
 
 pub struct RingLog {
@@ -63,7 +87,7 @@ impl RingLog {
         for rec in self.last(pending) {
             let _ = writeln!(
                 out,
-                "{} -> {} ({:?}) some={:.1}% full={:.1}% some10={:.2} full10={:.2} refault/s={:.0} pswpin/s={:.0} majflt/s={:.0}",
+                "{} -> {} ({:?}) some={:.1}% full={:.1}% some10={:.2} full10={:.2} refault/s={:.0} pswpin/s={:.0} majflt/s={:.0} action={}",
                 rec.from.as_str(),
                 rec.to.as_str(),
                 rec.cause,
@@ -74,6 +98,7 @@ impl RingLog {
                 rec.vm.refault_per_s,
                 rec.vm.pswpin_per_s,
                 rec.vm.majfault_per_s,
+                rec.action.describe(),
             );
         }
         self.unflushed = 0;
@@ -94,6 +119,7 @@ mod tests {
             some_avg10: 6.0,
             full_avg10: 0.0,
             vm: VmRates::default(),
+            action: Action::None,
         }
     }
 

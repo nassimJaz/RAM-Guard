@@ -14,7 +14,8 @@ pub enum Mode {
     /// Journalise et notifie, n'agit jamais.
     #[default]
     Observe,
-    /// Agit sur les scopes lancés par `run` (à partir de M2).
+    /// Agit : met en pause les conteneurs listés dans `[docker]` (puis, à partir de M2,
+    /// les scopes lancés par `run`).
     Auto,
 }
 
@@ -32,6 +33,14 @@ impl Mode {
 pub struct Config {
     pub mode: Mode,
     pub thresholds: Thresholds,
+    pub docker: DockerConfig,
+}
+
+/// Conteneurs Docker à mettre en pause en `CRITICAL` (F-16). Vide par défaut : rien n'est touché.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerConfig {
+    pub pause_on_critical: Vec<String>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -86,9 +95,21 @@ mod tests {
     }
 
     #[test]
+    fn docker_section_is_optional() {
+        assert!(Config::default().docker.pause_on_critical.is_empty());
+        let cfg: Config =
+            toml::from_str("[docker]\npause_on_critical = [\"api-gateway\"]\n").unwrap();
+        assert_eq!(cfg.docker.pause_on_critical, ["api-gateway"]);
+        assert_eq!(cfg.mode, Mode::Observe);
+    }
+
+    #[test]
     fn roundtrip() {
         let cfg = Config {
             mode: Mode::Auto,
+            docker: DockerConfig {
+                pause_on_critical: vec!["api-gateway".into()],
+            },
             ..Config::default()
         };
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
