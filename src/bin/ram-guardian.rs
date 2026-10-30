@@ -26,13 +26,15 @@ struct Cli {
 enum Cmd {
     /// Affiche l'état courant du daemon.
     Status,
-    /// Affiche le mode, ou le change (observe : jamais d'action ; auto : agit sur les builds).
+    /// Affiche le mode, ou le change (observe : jamais d'action ; auto : met en pause les conteneurs listés).
     Mode { mode: Option<ModeArg> },
     /// Affiche les dernières décisions et les valeurs qui les ont causées.
     Why {
         #[arg(short = 'n', default_value_t = 20)]
         last: usize,
     },
+    /// Relance tout de suite les conteneurs que le daemon a mis en pause.
+    Resume,
     /// Installe et démarre le service systemd utilisateur.
     Setup {
         /// Arrête et retire le service (la config est gardée).
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         Cmd::Status => status(),
         Cmd::Mode { mode } => set_or_show_mode(mode),
         Cmd::Why { last } => why(last),
+        Cmd::Resume => resume(),
         Cmd::Setup { uninstall: false } => setup(),
         Cmd::Setup { uninstall: true } => uninstall(),
     };
@@ -93,8 +96,10 @@ fn status() -> io::Result<()> {
         mode,
         level_since_unix_ms,
         psi,
+        pressure,
         memory_locked,
         notifications,
+        paused_containers,
     } = call(Request::Status)?
     else {
         return Err(io::Error::other("réponse inattendue"));
@@ -106,7 +111,11 @@ fn status() -> io::Result<()> {
     );
     println!("mode      {}", mode.as_str());
     println!(
-        "pression  some avg10 {:.1} %   full avg10 {:.1} %",
+        "pression  some {:.1} %   full {:.1} %   (dernière mesure sur 1 s)",
+        pressure.some_pct, pressure.full_pct
+    );
+    println!(
+        "moyenne   some {:.1} %   full {:.1} %   (avg10, lissée sur 10 s)",
         psi.some.avg10, psi.full.avg10
     );
     println!(
@@ -125,6 +134,21 @@ fn status() -> io::Result<()> {
             "indisponibles"
         }
     );
+    if !paused_containers.is_empty() {
+        println!("en pause  {}", paused_containers.join(", "));
+    }
+    Ok(())
+}
+
+fn resume() -> io::Result<()> {
+    let Response::Resumed { containers } = call(Request::Resume)? else {
+        return Err(io::Error::other("réponse inattendue"));
+    };
+    if containers.is_empty() {
+        println!("aucun conteneur en pause");
+    } else {
+        println!("relancés : {}", containers.join(", "));
+    }
     Ok(())
 }
 
@@ -152,16 +176,17 @@ fn why(last: usize) -> io::Result<()> {
     }
     for r in records {
         println!(
-            "{:>12}  {:>8} -> {:<8}  {:<7}  some {:5.1} %  full {:5.1} %  refault/s {:>6.0}  pswpin/s {:>5.0}  majflt/s {:>5.0}",
+            "{:>12}  {:>8} -> {:<8}  {:<9}  some {:5.1} %  full {:5.1} %  refault/s {:>6.0}  pswpin/s {:>5.0}  majflt/s {:>5.0}  {}",
             ago(r.unix_ms),
             r.from.as_str(),
             r.to.as_str(),
             format!("{:?}", r.cause).to_lowercase(),
-            r.some_avg10,
-            r.full_avg10,
+            r.pressure.some_pct,
+            r.pressure.full_pct,
             r.vm.refault_per_s,
             r.vm.pswpin_per_s,
             r.vm.majfault_per_s,
+            r.action.describe(),
         );
     }
     Ok(())

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Mode;
-use crate::psi::PsiSnapshot;
+use crate::psi::{Pressure, PsiSnapshot};
 use crate::ringlog::Record;
 use crate::state::Level;
 
@@ -21,8 +21,14 @@ pub const MAX_WHY: usize = 200;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    SetMode { mode: Mode },
-    Why { last: usize },
+    SetMode {
+        mode: Mode,
+    },
+    Why {
+        last: usize,
+    },
+    /// Relance tout de suite les conteneurs que le daemon a mis en pause.
+    Resume,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,14 +39,22 @@ pub enum Response {
         mode: Mode,
         level_since_unix_ms: u64,
         psi: PsiSnapshot,
+        /// Dernière pression mesurée seconde par seconde.
+        pressure: Pressure,
         memory_locked: bool,
         notifications: bool,
+        /// Conteneurs que le daemon a mis en pause et pas encore relancés.
+        #[serde(default)]
+        paused_containers: Vec<String>,
     },
     Mode {
         mode: Mode,
     },
     Why {
         records: Vec<Record>,
+    },
+    Resumed {
+        containers: Vec<String>,
     },
     Error {
         message: String,
